@@ -31,6 +31,7 @@ jobs:
         env:
           MANIFOLD_API_KEY: ${{ secrets.MANIFOLD_API_KEY }}
           LIVE: ${{ vars.LIVE }}
+          SKIP_USERS: ${{ vars.SKIP_USERS }}
       - name: restart
         if: always()
         run: gh workflow run loop.yml --ref "$GITHUB_REF_NAME"

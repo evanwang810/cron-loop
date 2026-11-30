@@ -15,6 +15,7 @@ import numpy as np
 
 import amm
 import api
+import deadline
 from book import MIN_TRADERS, Book, Position, limit_for
 from features import DAY, History, move_features, snapshot_features
 from model import Bettors, Model
@@ -68,7 +69,21 @@ class Trader:
         self.bettors = Bettors(HERE / "users.npz")
         self.users: dict[str, dict] = {}
         self.book = Book(STATE, MODE, float(CFG.get("bankroll", 500)))
+        self.skip = self.skip_ids()
         self.sync_cash()
+
+    @staticmethod
+    def skip_ids() -> set[str]:
+        """User ids whose moves never open a trade: the usernames in SKIP_USERS (comma-separated), plus this bot's own account."""
+        ids = set()
+        for name in filter(None, (s.strip() for s in os.environ.get("SKIP_USERS", "").split(","))):
+            try:
+                ids.add(api.get(f"user/{name}")["id"])
+            except Exception:  # noqa: BLE001  (the log is public: no names in it)
+                say("SKIP_USERS: one name could not be looked up")
+        if MODE == "live":
+            ids.add(api.get("me")["id"])
+        return ids
 
     def sync_cash(self) -> None:
         if MODE == "live":
@@ -81,8 +96,10 @@ class Trader:
             except Exception:
                 self.users[uid] = {}
 
-    def inputs(self, feats: dict, liq: float, uid: str | None) -> np.ndarray:
+    def inputs(self, feats: dict, liq: float, uid: str | None, m: dict, now: int) -> np.ndarray:
         feats = dict(feats, liq_log=math.log1p(liq))
+        if "dl_has" in self.model.names:
+            feats.update(deadline.inputs(m.get("question") or "", int(m["createdTime"]), now))
         if feats.get("is_move") == 1.0:
             amount_log = feats.get("amount_log", math.nan)
             feats["amount_over_liq"] = math.expm1(amount_log) / liq if amount_log == amount_log else math.nan
@@ -128,6 +145,8 @@ class Trader:
         h = History({**m, "id": cid}, rows)
         uid = None
         if spike is not None:
+            if spike["userId"] in self.skip and cid not in self.book.positions:  # never open a trade against our own accounts
+                return
             i = next((k for k, b in enumerate(h.bets) if b[0] == spike["createdTime"] and b[1] == spike["userId"] and abs(b[5] - b[4]) >= MOVE_MIN), None)
             if i is None:
                 return
@@ -136,7 +155,7 @@ class Trader:
             feats = move_features(h, i, now, self.users)
         else:
             feats = snapshot_features(h, now)
-        hold_yes, hold_no = self.model.hold_values(self.inputs(feats, liq, uid), price)
+        hold_yes, hold_no = self.model.hold_values(self.inputs(feats, liq, uid, m, now), price)
         pos = self.book.positions.get(cid)
         if pos is not None:
             sell_it, value = self.book.exit_now(pos, price, liq, pp, hold_yes, hold_no)
@@ -151,7 +170,7 @@ class Trader:
         if hold_yes <= price and hold_no <= 1.0 - price:
             return
         self.sync_cash()
-        entry = self.book.choose_entry(price, liq, pp, hold_yes, hold_no)
+        entry = self.book.choose_entry(price, liq, pp, hold_yes, hold_no, CFG.get("side_cap", []))
         if entry is not None:
             self.buy(cid, m, entry, price, now)
 

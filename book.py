@@ -87,8 +87,10 @@ class Book:
                         why, round(p.entry_price, 4), "" if exit_price is None else round(exit_price, 4), round(p.edge, 4)])
         return proceeds - p.cost
 
-    def choose_entry(self, price: float, liq: float, pp: float, hold_yes: float, hold_no: float) -> Entry | None:
-        """Best side and stake by predicted profit after worst-case slippage, capped by Kelly and 20% of equity."""
+    def choose_entry(self, price: float, liq: float, pp: float, hold_yes: float, hold_no: float,
+                     side_cap: list[list[float]] = ()) -> Entry | None:
+        """Best side and stake by predicted profit after worst-case slippage, capped by Kelly, 20% of equity, and
+        side_cap rules [price above which, max stake] (small stakes on favorites, where real news costs the most)."""
         if hold_yes <= price and hold_no <= 1.0 - price:
             return None
         equity = self.equity()
@@ -104,6 +106,9 @@ class Book:
             c = price if yes else 1.0 - price
             kelly = max((hold_yes if yes else hold_no) - c, 0.0) / max(1.0 - c, 1e-9)
             profit = np.where(sizes <= kelly * equity, profit, -np.inf)
+            for above, most in side_cap:
+                if c > above:
+                    profit = np.where(sizes <= most, profit, -np.inf)
             k = int(np.argmax(profit))
             if profit[k] > top:
                 top = float(profit[k])

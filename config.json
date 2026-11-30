@@ -1,1 +1,1 @@
-{"no_daily": true, "hold_days": 0, "bankroll": 500}
+{"no_daily": true, "hold_days": 0, "bankroll": 500, "side_cap": [[0.8, 10]]}
