@@ -16,6 +16,7 @@ import numpy as np
 import amm
 import api
 import deadline
+import poly
 from book import MIN_TRADERS, Book, Position, limit_for
 from features import DAY, History, move_features, snapshot_features
 from model import Bettors, Model
@@ -106,7 +107,7 @@ class Trader:
             feats.update(self.bettors.inputs(uid))
         return np.array([feats.get(n, math.nan) for n in self.model.names], float)
 
-    def buy(self, cid: str, m: dict, entry, price: float, now: int) -> None:  # noqa: ANN001
+    def buy(self, cid: str, m: dict, entry, price: float, now: int, source: str = "fade") -> None:  # noqa: ANN001
         size, shares = entry.size, entry.shares
         if MODE == "live":
             r = api.post("bet", {"contractId": cid, "amount": size, "outcome": entry.side, "limitProb": limit_for(entry.side, entry.after), "expiresMillisAfter": 1000})
@@ -116,8 +117,8 @@ class Trader:
                 return
         self.book.cash -= size
         side_price = price if entry.side == "YES" else 1.0 - price
-        self.book.positions[cid] = Position(entry.side, shares, size, now, side_price, entry.edge, m.get("question") or "", m.get("url") or "", int(m["createdTime"]), self.next_daily(int(m["createdTime"]), now))
-        say(f"BUY {entry.side} {size:.0f} at {side_price:.3f} edge {entry.edge:+.3f} | {m['question'][:70]}")
+        self.book.positions[cid] = Position(entry.side, shares, size, now, side_price, entry.edge, m.get("question") or "", m.get("url") or "", int(m["createdTime"]), self.next_daily(int(m["createdTime"]), now), source)
+        say(f"BUY{'' if source == 'fade' else ' (' + source + ')'} {entry.side} {size:.0f} at {side_price:.3f} edge {entry.edge:+.3f} | {m['question'][:70]}")
 
     @staticmethod
     def next_daily(created: int, now: int) -> int:
@@ -133,6 +134,9 @@ class Trader:
 
     def look(self, cid: str, spike: dict | None) -> None:
         now = now_ms()
+        held = self.book.positions.get(cid)
+        if held is not None and held.source != "fade":  # the gap trader manages its own positions
+            return
         m = api.get(f"market/{cid}")
         if not tradable(m):
             return
@@ -187,10 +191,11 @@ class Trader:
                     value = {"YES": 1.0, "NO": 0.0}.get(res)
                     if res == "MKT":
                         value = float(m.get("resolutionProbability") or m.get("probability") or 0.5)
+                    tag = "" if pos.source == "fade" else pos.source + " "
                     if value is None:  # N/A pays back what went in
-                        self.book.close(cid, pos.cost, now, "refund", None)
+                        self.book.close(cid, pos.cost, now, tag + "refund", None)
                     else:
-                        self.book.close(cid, pos.shares * (value if pos.side == "YES" else 1.0 - value), now, "resolved", value if pos.side == "YES" else 1.0 - value)
+                        self.book.close(cid, pos.shares * (value if pos.side == "YES" else 1.0 - value), now, tag + "resolved", value if pos.side == "YES" else 1.0 - value)
                     say(f"RESOLVED {res} | {pos.question[:70]}")
                 elif pos.next_daily <= now:
                     pos.next_daily = self.next_daily(pos.created, now)
@@ -216,7 +221,13 @@ def main() -> None:
     b = t.book
     delay = t.model.delay_ms
     say(f"start: {MODE}, cash {b.cash:.1f}, {len(b.positions)} open, entry delay {delay / 1000:.0f}s")
-    start, saved, settled = time.time(), 0.0, 0.0
+    start, saved, settled, polled = time.time(), 0.0, 0.0, 0.0
+    gaps = None
+    if CFG.get("poly"):
+        try:
+            gaps = poly.Gaps(t, CFG["poly"], tradable, say)
+        except Exception as e:  # noqa: BLE001  (the second strategy must never stop the first)
+            say(f"polymarket strategy off: {e}")
     since = max(b.last_seen, now_ms() - 60_000)
     seen: set[str] = set()
     due: list[tuple[int, int, str, dict]] = []
@@ -253,6 +264,12 @@ def main() -> None:
                 say(f"look error {cid}: {e} {detail}")
                 with (STATE / f"{MODE}_errors.log").open("a", encoding="utf-8") as f:
                     f.write(f"{now_ms()} {cid} {e} {detail}\n")
+        if gaps is not None and not stop and time.time() - polled > CFG["poly"].get("every_sec", 300):
+            polled = time.time()
+            try:
+                gaps.step(now_ms())
+            except Exception as e:  # noqa: BLE001
+                say(f"polymarket step failed: {e}")
         if time.time() - settled > SETTLE_SEC:
             settled = time.time()
             t.settle()

@@ -34,6 +34,7 @@ class Position:
     url: str
     created: int
     next_daily: int
+    source: str = "fade"  # which strategy opened it: "fade" (spike model) or "poly" (Polymarket gap)
 
 
 @dataclass
