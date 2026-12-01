@@ -171,6 +171,10 @@ class Trader:
             return
         if h.uniq[h.upto(now)] < MIN_TRADERS or liq < 1 or (spike is None and CFG.get("no_daily")):
             return
+        if CFG.get("skip_past_deadline"):
+            stated = deadline.deadline_ms(m.get("question") or "", int(m["createdTime"]))
+            if stated is not None and now > stated:  # the date in the question has passed: a move here is usually the answer arriving
+                return
         if hold_yes <= price and hold_no <= 1.0 - price:
             return
         self.sync_cash()
