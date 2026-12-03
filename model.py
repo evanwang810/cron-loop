@@ -22,9 +22,14 @@ class Model:
     def hold_values(self, x: np.ndarray, price: float) -> tuple[float, float]:
         """Predicted value of holding one YES share and one NO share, shrunk toward the price as in the backtest."""
         z = (np.where(np.isnan(x), self.med, x) - self.mu) / self.sd
-        h = np.maximum(self.w0 @ z + self.b0, 0.0)
-        h = np.maximum(self.w1 @ h + self.b1, 0.0)
-        net = np.clip(self.w2 @ h + self.b2, 0.0, 1.0)
+        if self.w0.ndim == 3:  # several nets stacked (k, out, in): each clipped, then averaged, as bot.ens.Tinies
+            h = np.maximum(np.einsum("koi,i->ko", self.w0, z) + self.b0, 0.0)
+            h = np.maximum(np.einsum("koi,ki->ko", self.w1, h) + self.b1, 0.0)
+            net = np.clip(np.einsum("koi,ki->ko", self.w2, h) + self.b2, 0.0, 1.0).mean(0)
+        else:
+            h = np.maximum(self.w0 @ z + self.b0, 0.0)
+            h = np.maximum(self.w1 @ h + self.b1, 0.0)
+            net = np.clip(self.w2 @ h + self.b2, 0.0, 1.0)
         base = np.array([price, 1.0 - price])
         lam = self.lam
         if self.lams is not None and x[self.i_move] == 1:  # per-bucket shrink, as v8.buckets_of
