@@ -1,1 +1,1 @@
-{"no_daily": true, "hold_days": 0, "bankroll": 500, "side_cap": [[0.8, 10]], "skip_past_deadline": true, "poly": {"gap": 0.08, "stake": 10, "exit": 0.01, "every_sec": 300}}
+{"no_daily": true, "hold_days": 0, "bankroll": 500, "side_cap": [[0.8, 10]], "skip_past_deadline": true, "poly": {"gap": 0.08, "stake": 10, "exit": 0.01, "every_sec": 300}, "mc_answers": true}
