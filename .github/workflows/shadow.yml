@@ -1,0 +1,50 @@
+name: shadow
+
+# Research only: records public game-market prices (Manifold bets next to Polymarket's order book). It places no bets
+# and uses no API key. Separate from loop.yml so nothing here can stop the trading loop. Logs are kept as run artifacts.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [shadow_watch.py, .github/workflows/shadow.yml]
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: shadow
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -q websockets
+      - run: python -u shadow_watch.py
+        env:
+          GAMES_OUT: shadow_logs
+          GAMES_TAG: ${{ github.run_id }}
+          GAMES_MAX_SEC: "20000"
+      - name: pack
+        if: always()
+        run: gzip -r shadow_logs || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shadow-${{ github.run_id }}
+          path: shadow_logs/
+          retention-days: 30
+          if-no-files-found: ignore
+      - name: restart (until 2026-12-18)
+        if: always()
+        run: if [ "$(date -u +%Y%m%d)" -lt 20261218 ]; then gh workflow run shadow.yml --ref "$GITHUB_REF_NAME"; fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
