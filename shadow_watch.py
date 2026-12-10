@@ -12,6 +12,7 @@ What is logged, one JSON object per line in data/games/log_YYYYMMDD.jsonl ("t" =
 - trade  Polymarket trades on that token
 - res    the Manifold market resolved
 - score  a score or game-status change from a free live feed (ESPN scoreboards for NBA/NHL/NFL, the NHL's own API)
+- pscore a message from Polymarket's live sports stream (push, no key) for the leagues we watch, when it changes
 - gap    a feed dropped and reconnected, or the logger started (the replay skips the next 30 seconds)
 
 Reads public data only: no API key, no bets, nothing about the user's account.
@@ -53,6 +54,8 @@ DISCOVER_SEC = 300
 SCORE_SEC = 3
 ESPN = {"NBA": "basketball/nba", "NHL": "hockey/nhl", "NFL": "football/nfl"}
 NHL_API = "https://api-web.nhle.com/v1/score/now"
+POLY_SPORTS_WS = "wss://sports-api.polymarket.com/ws"
+POLY_LEAGUES = {"nba", "nhl", "nfl", "cs2", "dota2", "cbb", "cfb", "lol", "val"}
 TAG = f"{os.environ['GAMES_TAG']}_" if os.environ.get("GAMES_TAG") else ""
 MAX_SEC = float(os.environ.get("GAMES_MAX_SEC") or 0)
 
@@ -205,6 +208,30 @@ class Watch:
                         self.counts["score"] = self.counts.get("score", 0) + 1
                         self.log.write("score", src=src, league=lg, gid=gid, away=away, home=home, away_score=sa, home_score=sh, status=status, clock=clock, period=period)
 
+    async def poly_sports_loop(self) -> None:
+        last: dict[str, tuple] = {}
+        async for ws in websockets.connect(POLY_SPORTS_WS, ping_interval=20):
+            try:
+                async for raw in ws:
+                    try:
+                        d = json.loads(raw)
+                    except ValueError:
+                        continue
+                    for x in d if isinstance(d, list) else [d]:
+                        if not isinstance(x, dict) or x.get("leagueAbbreviation") not in POLY_LEAGUES:
+                            continue
+                        key = str(x.get("gameId") or x.get("slug"))
+                        state = (x.get("score"), x.get("period"), x.get("status"), x.get("live"), x.get("ended"))
+                        if last.get(key) != state:
+                            last[key] = state
+                            self.counts["pscore"] = self.counts.get("pscore", 0) + 1
+                            self.log.write("pscore", **{k: x.get(k) for k in ("gameId", "slug", "leagueAbbreviation", "homeTeam", "awayTeam", "score", "period",
+                                                                              "elapsed", "status", "live", "ended", "finishedTimestamp")})
+            except (websockets.ConnectionClosed, OSError) as e:
+                print(f"Polymarket sports stream dropped: {e!r}", flush=True)
+            self.log.write("gap", feed="poly_sports")
+            await asyncio.sleep(1)
+
     # ---- Manifold bets
     async def manifold_loop(self) -> None:
         async for ws in websockets.connect(MANIFOLD_WS, ping_interval=20):
@@ -318,7 +345,7 @@ class Watch:
 
     async def run(self) -> None:
         self.log.write("gap", feed="start")
-        work = asyncio.gather(self.discover_loop(), self.manifold_loop(), self.poly_loop(), self.scores_loop())
+        work = asyncio.gather(self.discover_loop(), self.manifold_loop(), self.poly_loop(), self.scores_loop(), self.poly_sports_loop())
         try:
             await asyncio.wait_for(work, MAX_SEC or None)
         except asyncio.TimeoutError:
