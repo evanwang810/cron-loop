@@ -11,9 +11,15 @@ What is logged, one JSON object per line in data/games/log_YYYYMMDD.jsonl ("t" =
 - book   Polymarket best bid/ask for the first team's token whenever either changes
 - trade  Polymarket trades on that token
 - res    the Manifold market resolved
+- score  a score or game-status change from a free live feed (ESPN scoreboards for NBA/NHL/NFL, the NHL's own API)
 - gap    a feed dropped and reconnected, or the logger started (the replay skips the next 30 seconds)
 
 Reads public data only: no API key, no bets, nothing about the user's account.
+
+Score feeds (added 2026-12-10, reading fixed before any data): the first three logged games showed the winning bot
+moving before Polymarket's book, so the book is not the fastest signal. For every NHL goal and NFL score: the seconds
+between Manifold's first 3+ point move toward the scoring team and our receipt of the score change. If the feeds
+arrive after that move in most cases, free score feeds cannot beat the bots and only a paid real-time feed could.
 
 py -m games.watch            (runs until stopped)
 
@@ -44,6 +50,9 @@ OUT = Path(os.environ.get("GAMES_OUT") or Path(__file__).resolve().parent.parent
 HOUR = 3_600_000
 BEFORE, AFTER = float(os.environ.get("GAMES_BEFORE_H") or 2) * HOUR, 8 * HOUR  # follow a game from 2h before its start until it resolves (at most 8h after)
 DISCOVER_SEC = 300
+SCORE_SEC = 3
+ESPN = {"NBA": "basketball/nba", "NHL": "hockey/nhl", "NFL": "football/nfl"}
+NHL_API = "https://api-web.nhle.com/v1/score/now"
 TAG = f"{os.environ['GAMES_TAG']}_" if os.environ.get("GAMES_TAG") else ""
 MAX_SEC = float(os.environ.get("GAMES_MAX_SEC") or 0)
 
@@ -162,6 +171,40 @@ class Watch:
             print(f"{datetime.now(timezone.utc):%H:%M:%S} watching {len(self.pairs)} games ({live} started); logged so far: {self.counts}", flush=True)
             await asyncio.sleep(DISCOVER_SEC)
 
+    # ---- live scores
+    @staticmethod
+    def espn(league: str) -> list[tuple]:
+        out = []
+        for e in fetch(f"https://site.api.espn.com/apis/site/v2/sports/{ESPN[league]}/scoreboard").get("events") or []:
+            c = {t["homeAway"]: t for t in e["competitions"][0]["competitors"]}
+            st = e.get("status") or {}
+            out.append(("espn", e["id"], c["away"]["team"]["displayName"], c["home"]["team"]["displayName"], c["away"].get("score"), c["home"].get("score"),
+                        (st.get("type") or {}).get("name"), st.get("displayClock"), st.get("period")))
+        return out
+
+    @staticmethod
+    def nhl() -> list[tuple]:
+        return [("nhl", str(g["id"]), g["awayTeam"]["name"]["default"], g["homeTeam"]["name"]["default"], g["awayTeam"].get("score"), g["homeTeam"].get("score"),
+                 g.get("gameState"), (g.get("clock") or {}).get("timeRemaining"), g.get("period")) for g in fetch(NHL_API).get("games") or []]
+
+    async def scores_loop(self) -> None:
+        last: dict[tuple, tuple] = {}
+        while True:
+            await asyncio.sleep(SCORE_SEC)
+            now = now_ms()
+            leagues = {p["league"] for p in self.pairs.values() if p["start"] - 300_000 <= now}
+            jobs = [(lg, self.espn, (lg,)) for lg in leagues if lg in ESPN] + ([("NHL", self.nhl, ())] if "NHL" in leagues else [])
+            for lg, fn, args in jobs:
+                try:
+                    rows = await asyncio.to_thread(fn, *args)
+                except Exception:  # noqa: BLE001  (a failed poll is simply retried)
+                    continue
+                for src, gid, away, home, sa, sh, status, clock, period in rows:
+                    if last.get((src, gid)) != (sa, sh, status):
+                        last[(src, gid)] = (sa, sh, status)
+                        self.counts["score"] = self.counts.get("score", 0) + 1
+                        self.log.write("score", src=src, league=lg, gid=gid, away=away, home=home, away_score=sa, home_score=sh, status=status, clock=clock, period=period)
+
     # ---- Manifold bets
     async def manifold_loop(self) -> None:
         async for ws in websockets.connect(MANIFOLD_WS, ping_interval=20):
@@ -275,7 +318,7 @@ class Watch:
 
     async def run(self) -> None:
         self.log.write("gap", feed="start")
-        work = asyncio.gather(self.discover_loop(), self.manifold_loop(), self.poly_loop())
+        work = asyncio.gather(self.discover_loop(), self.manifold_loop(), self.poly_loop(), self.scores_loop())
         try:
             await asyncio.wait_for(work, MAX_SEC or None)
         except asyncio.TimeoutError:
