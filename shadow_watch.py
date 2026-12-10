@@ -13,6 +13,9 @@ What is logged, one JSON object per line in data/games/log_YYYYMMDD.jsonl ("t" =
 - res    the Manifold market resolved
 - score  a score or game-status change from a free live feed (ESPN scoreboards for NBA/NHL/NFL, the NHL's own API)
 - pscore a message from Polymarket's live sports stream (push, no key) for the leagues we watch, when it changes
+- escore a score or status change from ESPN's own push stream (FastCast, the feed behind espn.com's live scoreboards;
+         no key): event id, teams, scores, status, ESPN's server time "ts"
+- eraw   the raw score/status operations of each ESPN push message (kept in case the state tracking is wrong)
 - gap    a feed dropped and reconnected, or the logger started (the replay skips the next 30 seconds)
 
 Reads public data only: no API key, no bets, nothing about the user's account.
@@ -30,6 +33,7 @@ many seconds), GAMES_BEFORE_H (start following a game this many hours before it 
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import re
@@ -37,6 +41,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
+import zlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -55,6 +60,8 @@ SCORE_SEC = 3
 ESPN = {"NBA": "basketball/nba", "NHL": "hockey/nhl", "NFL": "football/nfl"}
 NHL_API = "https://api-web.nhle.com/v1/score/now"
 POLY_SPORTS_WS = "wss://sports-api.polymarket.com/ws"
+FASTCAST_HOST = "https://fastcast.semfs.engsvc.go.com/public/websockethost"
+FASTCAST_TOPICS = ("event-hockey-nhl", "event-basketball-nba", "event-football-nfl")
 POLY_LEAGUES = {"nba", "nhl", "nfl", "cs2", "dota2", "cbb", "cfb", "lol", "val"}
 TAG = f"{os.environ['GAMES_TAG']}_" if os.environ.get("GAMES_TAG") else ""
 MAX_SEC = float(os.environ.get("GAMES_MAX_SEC") or 0)
@@ -208,6 +215,92 @@ class Watch:
                         self.counts["score"] = self.counts.get("score", 0) + 1
                         self.log.write("score", src=src, league=lg, gid=gid, away=away, home=home, away_score=sa, home_score=sh, status=status, clock=clock, period=period)
 
+    # ---- ESPN FastCast (push)
+    @staticmethod
+    def _patch(doc: object, ops: list) -> object:
+        """Apply JSON-patch operations (add/replace/remove) to doc in place; returns the (possibly new) root."""
+        for op in ops:
+            parts = [x.replace("~1", "/").replace("~0", "~") for x in op.get("path", "").split("/")[1:]]
+            if not parts:
+                doc = op.get("value")
+                continue
+            parent = doc
+            for x in parts[:-1]:
+                parent = parent[int(x)] if isinstance(parent, list) else parent[x]
+            key = parts[-1]
+            if isinstance(parent, list):
+                i = len(parent) if key == "-" else int(key)
+                if op["op"] == "add":
+                    parent.insert(i, op["value"])
+                elif op["op"] == "replace":
+                    parent[i] = op["value"]
+                elif op["op"] == "remove":
+                    parent.pop(i)
+            else:
+                if op["op"] in ("add", "replace"):
+                    parent[key] = op["value"]
+                elif op["op"] == "remove":
+                    parent.pop(key, None)
+        return doc
+
+    def _espn_scan(self, topic: str, doc: dict, last: dict, ts: object) -> None:
+        for sp in doc.get("sports") or []:
+            for lg in sp.get("leagues") or []:
+                for ev in lg.get("events") or []:
+                    comp = {c.get("homeAway"): c for c in ev.get("competitors") or []}
+                    st = ((ev.get("fullStatus") or {}).get("type") or {})
+                    state = ((comp.get("away") or {}).get("score"), (comp.get("home") or {}).get("score"), st.get("name"), (ev.get("fullStatus") or {}).get("period"))
+                    if last.get(ev.get("id")) != state:
+                        last[ev.get("id")] = state
+                        self.counts["escore"] = self.counts.get("escore", 0) + 1
+                        self.log.write("escore", topic=topic, eid=ev.get("id"), name=ev.get("name"), away_score=state[0], home_score=state[1],
+                                       status=state[2], period=state[3], clock=(ev.get("fullStatus") or {}).get("displayClock"), ts=ts)
+
+    async def espn_loop(self) -> None:
+        while True:
+            try:
+                h = await asyncio.to_thread(fetch, FASTCAST_HOST)
+                url = f"wss://{h['ip']}:{h['securePort']}/FastcastService/pubsub/profiles/12000?TrafficManager-Token={h['token']}"
+                async with websockets.connect(url, ping_interval=20, open_timeout=15) as ws:
+                    await ws.send(json.dumps({"op": "C"}))
+                    sid = json.loads(await ws.recv())["sid"]
+                    for tc in FASTCAST_TOPICS:
+                        await ws.send(json.dumps({"op": "S", "sid": sid, "tc": tc}))
+                    docs: dict[str, dict] = {}
+                    last: dict = {}
+                    async for raw in ws:
+                        d = json.loads(raw)
+                        tc, op = d.get("tc"), d.get("op")
+                        if op == "H" and isinstance(d.get("pl"), str) and d["pl"].startswith("http"):
+                            docs[tc] = await asyncio.to_thread(fetch, d["pl"])
+                            self._espn_scan(tc, docs[tc], last, None)
+                            continue
+                        if op not in ("P", "R") or not d.get("pl"):
+                            continue
+                        body = json.loads(d["pl"]) if isinstance(d["pl"], str) else d["pl"]
+                        pl, ts = body.get("pl"), body.get("ts")
+                        if body.get("~c") and isinstance(pl, str):
+                            pl = zlib.decompress(base64.b64decode(pl)).decode("utf-8")
+                        ops = json.loads(pl) if isinstance(pl, str) else pl
+                        if isinstance(ops, dict):
+                            docs[tc] = ops
+                        elif isinstance(ops, list):
+                            keep = [o for o in ops if re.search(r"score|status|period", o.get("path", ""))]
+                            if keep:
+                                self.log.write("eraw", topic=tc, ts=ts, ops=keep[:50])
+                            if tc in docs:
+                                try:
+                                    docs[tc] = self._patch(docs[tc], ops)
+                                except (KeyError, IndexError, ValueError, TypeError):
+                                    docs.pop(tc, None)  # out of step: wait for the next checkpoint (eraw keeps the raw data)
+                                    continue
+                        if tc in docs:
+                            self._espn_scan(tc, docs[tc], last, ts)
+            except Exception as e:  # noqa: BLE001  (any failure: reconnect)
+                print(f"ESPN stream dropped: {e!r}", flush=True)
+            self.log.write("gap", feed="espn")
+            await asyncio.sleep(2)
+
     async def poly_sports_loop(self) -> None:
         last: dict[str, tuple] = {}
         async for ws in websockets.connect(POLY_SPORTS_WS, ping_interval=20):
@@ -345,7 +438,7 @@ class Watch:
 
     async def run(self) -> None:
         self.log.write("gap", feed="start")
-        work = asyncio.gather(self.discover_loop(), self.manifold_loop(), self.poly_loop(), self.scores_loop(), self.poly_sports_loop())
+        work = asyncio.gather(self.discover_loop(), self.manifold_loop(), self.poly_loop(), self.scores_loop(), self.poly_sports_loop(), self.espn_loop())
         try:
             await asyncio.wait_for(work, MAX_SEC or None)
         except asyncio.TimeoutError:
