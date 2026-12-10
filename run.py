@@ -5,6 +5,7 @@ import heapq
 import json
 import math
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -49,6 +50,12 @@ def tradable(m: dict) -> bool:
             and m.get("token", "MANA") == "MANA" and "--cash" not in (m.get("url") or "") and bool((m.get("pool") or {}).get("YES")))
 
 
+# Answers that are single sports games ("Chiefs beat Rams (12/03)", "Arsenal vs Chelsea", weekly all-games markets):
+# in-game moves there are informed (fast bots with live data), and in backtests these answers made +0.2% against +8.2%
+# for all other answers (bot/megaexp.py, 2026-12-10); the largest ones (NFL mega-markets) were never in the training data.
+GAME_ANSWER = re.compile(r"all games|all fixtures|matchweek|nfl.*mega-market|world cup mega-market|\|.*\bbeat\b|\|.*\bvs\.?\s", re.I)
+
+
 def answer_view(m: dict, aid: str) -> dict | None:
     """One answer of a multiple-choice market whose answers each have their own pool, seen as a yes/no market the way
     training saw it (bot/multi.py): its own pool, price and liquidity, created no earlier than the market, the market's
@@ -58,6 +65,8 @@ def answer_view(m: dict, aid: str) -> dict | None:
         return None
     a = next((a for a in m.get("answers") or [] if a.get("id") == aid), None)
     if a is None or a.get("resolution") or not (a.get("pool") or {}).get("YES"):
+        return None
+    if CFG.get("skip_game_answers") and GAME_ANSWER.search(f"{m.get('question')} | {a.get('text')}"):
         return None
     return {**m, "id": f"{m['id']}:{aid}", "question": f"{m.get('question')} | {a.get('text')}", "pool": a["pool"], "p": a.get("p") or 0.5,
             "probability": a.get("probability"), "totalLiquidity": a.get("totalLiquidity"),
