@@ -17,6 +17,7 @@ import numpy as np
 import amm
 import api
 import deadline
+import onepool
 import poly
 from book import MIN_TRADERS, Book, Position, limit_for
 from features import DAY, History, move_features, snapshot_features
@@ -281,6 +282,12 @@ def main() -> None:
             gaps = poly.Gaps(t, CFG["poly"], tradable, say)
         except Exception as e:  # noqa: BLE001  (the second strategy must never stop the first)
             say(f"polymarket strategy off: {e}")
+    one = None
+    if CFG.get("onepool"):
+        try:
+            one = onepool.OnePool(HERE, STATE, CFG["onepool"], t.skip, say)
+        except Exception as e:  # noqa: BLE001  (a paper test must never stop the real strategies)
+            say(f"onepool off: {e}")
     since = max(b.last_seen, now_ms() - 60_000)
     seen: set[str] = set()
     due: list[tuple[int, int, str, dict]] = []
@@ -296,6 +303,8 @@ def main() -> None:
                 b.last_seen = max(b.last_seen, bt)
                 if x.get("isRedemption") or abs(round(x.get("probAfter") or 0, 4) - round(x.get("probBefore") or 0, 4)) < MOVE_MIN:
                     continue
+                if one is not None:
+                    one.note(x)
                 key = x["contractId"]
                 if x.get("answerId"):  # each answer of a market with independent answers is its own market, as in training
                     if t.mc_model is None or key in t.sum_to_one:
@@ -322,6 +331,11 @@ def main() -> None:
                 say(f"look error {key}: {e} {detail}")
                 with (STATE / f"{MODE}_errors.log").open("a", encoding="utf-8") as f:
                     f.write(f"{now_ms()} {key} {e} {detail}\n")
+        if one is not None and not stop:
+            try:
+                one.step(now_ms())
+            except Exception as e:  # noqa: BLE001
+                say(f"onepool step failed: {e}")
         if gaps is not None and not stop and time.time() - polled > CFG["poly"].get("every_sec", 300):
             polled = time.time()
             try:
@@ -339,11 +353,15 @@ def main() -> None:
             saved = time.time()
             b.log_equity(now_ms())
             b.save()
+            if one is not None:
+                one.save(now_ms())
             push_state()
             say(f"cash {b.cash:.1f}, equity {b.equity():.1f}, {len(b.positions)} open")
         time.sleep(POLL_SEC)
     b.log_equity(now_ms())
     b.save()
+    if one is not None:
+        one.save(now_ms())
     push_state()
     say("done")
 
