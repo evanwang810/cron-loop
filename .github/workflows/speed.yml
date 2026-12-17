@@ -1,0 +1,30 @@
+name: speed
+
+# Research only: times public requests from GitHub's servers. No key, no bets. Separate from loop.yml.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [speed_probe.py, .github/workflows/speed.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3]
+      max-parallel: 1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -q websockets
+      - run: chronyc tracking 2>/dev/null | grep -E "System time|Stratum" || timedatectl | head -5
+      - run: python speed_probe.py
